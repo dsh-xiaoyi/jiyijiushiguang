@@ -700,6 +700,59 @@ export function apply(ctx, config) {
               }
             }
           } catch (e) { log("INJECT-SHARDS-FAIL " + String(e && e.message || e)) }
+          // ---- [DB-RULES-DETAIL-20261125] 规则库 detail 层：按话题命中自动注入 ----
+          // 背景：规则库里的 detail 层（长版规则）原先没有任何注入路径 —— 注入器只取 core 层，
+          //       这部分规则等于永远进不了会话；曾在 core 里加一条"指路规则"让会话自己去读文件，
+          //       实测不可靠（会话不一定去读）。
+          // 方案：与 conventions.d 分片同构 —— 同一个 recentTopic，命中 >=2 个关键词才注入，默认最多 2 条。
+          // 数据源：可配置的规则文本文件（默认 ops\guard-rules-text.md，由运维任务定期从库刷新），
+          //        读文件而不是每轮 spawn PowerShell，省掉一次进程启动。
+          try {
+            const rulesTextPath = String(config.rulesTextPath || 'C:\\dsh-mem\\ops\\guard-rules-text.md')
+            const RULE_DETAIL_CAP = Number(config.ruleDetailCap || 2)
+            const RULE_DETAIL_MIN_HITS = Number(config.ruleDetailMinHits || 2)
+            const RULE_DETAIL_MAX_CHARS = Number(config.ruleDetailMaxChars || 600)
+            if (rulesTextPath && existsSync(rulesTextPath) && RULE_DETAIL_CAP > 0) {
+              const rawRules = readFileSync(rulesTextPath, 'utf8')
+              const blocks = rawRules.split(/^## \[/m)
+              const cands = []
+              for (let bi = 1; bi < blocks.length; bi++) {
+                const blk = blocks[bi]
+                const mm = blk.match(/^(\d+)\]\s*([^\r\n]*)/)
+                if (!mm) continue
+                const rid = mm[1]
+                const rname = String(mm[2] || '').trim()
+                const b1 = blk.indexOf('```')
+                const b2 = blk.lastIndexOf('```')
+                if (b1 < 0 || b2 <= b1) continue
+                let rbody = blk.slice(b1 + 3, b2).trim()
+                if (!rbody) continue
+                if (rbody.length > RULE_DETAIL_MAX_CHARS) rbody = rbody.slice(0, RULE_DETAIL_MAX_CHARS) + ' …(截断，全文见 ' + rulesTextPath + ')'
+                // 关键词 = name+body 里的中文片段（2-3 字），与 recentTopic 做子串匹配
+                const segs = (rname + ' ' + rbody).match(/[\u4e00-\u9fff]{2,3}/g) || []
+                const uniq = Array.from(new Set(segs))
+                // [SCOPE-FIX-20261125] 这里必须用 recentTopic（外层作用域）；'topic' 是上面 shards 块里的
+                //   局部 const，在这里已出作用域 ⇒ 直接引用会 ReferenceError。
+                const hitKeys = uniq.filter(function (k) { return recentTopic.indexOf(k) >= 0 })
+                if (hitKeys.length >= RULE_DETAIL_MIN_HITS) {
+                  cands.push({ id: rid, name: rname, body: rbody, score: hitKeys.length, hits: hitKeys })
+                }
+              }
+              cands.sort(function (a, b) { return b.score - a.score })
+              const chosenRules = cands.slice(0, RULE_DETAIL_CAP)
+              if (chosenRules.length) {
+                SECTIONS.rules.push('')
+                SECTIONS.rules.push('### 规则库·detail 命中（按话题自动注入，最多 ' + RULE_DETAIL_CAP + ' 条）')
+                for (const rr2 of chosenRules) {
+                  SECTIONS.rules.push('')
+                  SECTIONS.rules.push('**[rule ' + rr2.id + '] ' + rr2.name + '**（命中: ' + rr2.hits.slice(0, 5).join('/') + '）')
+                  SECTIONS.rules.push(rr2.body)
+                }
+              }
+              log('INJECT-RULES-DETAIL injected=' + chosenRules.length + ' ids=' + (chosenRules.map(function (x) { return x.id }).join(',') || '-') +
+                ' cands=' + cands.length + ' cap=' + RULE_DETAIL_CAP + ' src=' + rulesTextPath)
+            }
+          } catch (e) { log("INJECT-RULES-DETAIL-FAIL " + String(e && e.message || e)) }
         }
       } catch (e) { }
 
